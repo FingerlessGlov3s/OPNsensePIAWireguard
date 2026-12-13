@@ -346,6 +346,19 @@ def InformNewIP(interfaceName):
     except subprocess.CalledProcessError as e:
         raise ValueError(f"Error executing command: {e}")
 
+def OPNsenseKeyPair():
+    """
+    Asks OPNsense to generate a new WireGuard key pair for us. Returns the dict with 'pubkey' and 'privkey'.
+    """
+    try:
+        request = GetRequest(opnsenseRequestsSession, f"{config['opnsenseURL']}/api/wireguard/server/keyPair/")
+    except ValueError as e:
+        raise ValueError(f"KeyPair - Error message: {str(e)}")
+    keyPair = json.loads(request.text)
+    if keyPair.get('status') != "ok":
+        raise ValueError("keyPair response non ok status - trying to generate wireGuard key pair")
+    return keyPair
+
 def GenerateFakeWGKey():
     key = secrets.token_bytes(32)
     public_key = base64.b64encode(key).decode('utf-8')
@@ -604,15 +617,10 @@ for instance_name in config.get('instances', {}):
         logger.debug(f"{instance_obj.Name} tunnel instance missing in OPNsense will create it.")
         logger.debug("Generating KeyPair.")
         try:
-            request = GetRequest(opnsenseRequestsSession, f"{config['opnsenseURL']}/api/wireguard/server/keyPair/")
+            keyPair = OPNsenseKeyPair()
         except ValueError as e:
-            logger.error(f"KeyPair - Error message: {str(e)}")
+            logger.error(str(e))
             sys.exit(1)
-
-        keyPair = json.loads(request.text)
-        if keyPair['status'] != "ok":
-            logger.error("keyPair response non ok status - trying to generate wireGuard key pair")
-            sys.exit(2)
 
         logger.debug("Adding new WireGuard instance (server)")
         instance_obj.WGPubkey = keyPair['pubkey']
@@ -859,6 +867,16 @@ for instance_obj in instances_array:
 
         logger.debug(f"Your PIA Token, DO NOT GIVE THIS TO ANYONE: {state.token}")
 
+    # Rotate our side of the tunnel's key pair every time we change server. PIA only ever sees the new public key,
+    # and it stops the same key being presented to every server we connect to. Nothing is saved to OPNsense until
+    # a server has accepted the key, so a failed attempt leaves the working key pair untouched.
+    try:
+        newKeyPair = OPNsenseKeyPair()
+    except ValueError as e:
+        logger.error(str(e))
+        sys.exit(1)
+    instance_obj.WGPubkey = newKeyPair['pubkey']
+
     # Each PIA server gives us a gateway IP (server_vip) and two tunnels can't share one, so work through the servers
     # PIA gave us for this region until we find one whose gateway IP isn't already in use by another tunnel.
     wireguardServerInfo = None
@@ -930,6 +948,8 @@ for instance_obj in instances_array:
     wireguardInstanceInfo['server']['dns'] = ''
     wireguardInstanceInfo['server']['gateway'] = wireguardServerInfo['server_vip']
     wireguardInstanceInfo['server']['peers'] = instance_obj.WGPeerUUID
+    wireguardInstanceInfo['server']['pubkey'] = newKeyPair['pubkey']
+    wireguardInstanceInfo['server']['privkey'] = newKeyPair['privkey']
     wireguardInstanceInfo['server']['port'] = instance_obj.WGPort
     wireguardInstanceInfo['server']['tunneladdress'] = wireguardServerInfo['peer_ip'] + '/32' # need to add /32 so it does not expand to /8
     del wireguardInstanceInfo['server']['instance'] # remove this as its not required in the request

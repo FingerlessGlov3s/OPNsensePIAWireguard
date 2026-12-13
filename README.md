@@ -11,7 +11,6 @@ You can also create a CRON job, allowing you to manually change the PIA server y
 **Prerequisites**
 ===
  1. OPNsense 25.7.11 or later
- 1. WireGuard Plugin Installed
  1. HTTPS WebUI enabled 
     1. `System: Settings: Administration -> Web GUI`
     1. `Protocol: HTTPS`

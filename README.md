@@ -2,7 +2,7 @@ OPNsense PIA Wireguard Script
 ===
 This script automates the process of setting up a Wireguard Point-To-Point VPN tunnel on OPNsense to connect to PIA's NextGen Wireguard servers.
 
-It will create a Wireguard Instance and a Peer on your OPNsense deployment automatically.  It will then maintain the tunnel to keep it up and connected, with an automated check every 5 minutes.
+It will create a Wireguard Instance and a Peer on your OPNsense deployment automatically.  It will then maintain the tunnel to keep it up and connected, with an automated check every 5 minutes, plus a check when OPNsense boots so the tunnel comes back without waiting for the next 5 minute check.
 
 You can also create a CRON job, allowing you to manually change the PIA server you are connected to.
 
@@ -42,6 +42,8 @@ You can also create a CRON job, allowing you to manually change the PIA server y
      - `fetch -o /conf https://raw.githubusercontent.com/FingerlessGlov3s/OPNsensePIAWireguard/main/PIAWireguard.py`
      - `fetch -o /conf https://raw.githubusercontent.com/FingerlessGlov3s/OPNsensePIAWireguard/main/ca.rsa.4096.crt`
      - `fetch -o /usr/local/opnsense/service/conf/actions.d https://raw.githubusercontent.com/FingerlessGlov3s/OPNsensePIAWireguard/main/actions_piawireguard.conf`
+     - `fetch -o /usr/local/etc/rc.syshook.d/start https://raw.githubusercontent.com/FingerlessGlov3s/OPNsensePIAWireguard/main/99-piawireguard`
+ 1. A note on that last file, it's the boot hook, see [Run at boot](#run-at-boot) below for what it does. OPNsense runs **every** file in `/usr/local/etc/rc.syshook.d/start/` at boot no matter what it's called, so don't leave copies, backups or half finished downloads in that folder.
  1. Download the latest Release from GitHub to your computer, to ensure it's a stable release
     1. https://github.com/FingerlessGlov3s/OPNsensePIAWireguard/releases
  1. Edit the `PIAWireguard.json` file using Notepad++ or your favourite IDE.
@@ -74,6 +76,8 @@ You can also create a CRON job, allowing you to manually change the PIA server y
  1. SSH to OPNsense and drop in to a terminal `option 8`. (If you've closed the previous SSH connection.)
  1. Run the following commands
      - Enable the file to be executed:  `chmod +x /conf/PIAWireguard.py`
+     - Enable the boot hook to be executed:  `chmod +x /usr/local/etc/rc.syshook.d/start/99-piawireguard`
+         - Don't skip this one. OPNsense runs the file at boot whether or not it's executable, so without the `chmod` every boot just logs a permission denied error instead.
      - Restarted the service:  `service configd restart`
      - Execute the script, in debug mode with output:  `/conf/PIAWireguard.py --debug`
  1. Go to Interfaces: Assignments in OPNsense, so we can assign the new interface for the tunnel/tunnels
@@ -101,6 +105,7 @@ You can also create a CRON job, allowing you to manually change the PIA server y
      1. Select `PIA WireGuard Monitor Tunnels` on the command dropdown
      1. Give it a Description of your choice.
      1. Click Save
+     1. Keep this cron job even though you've installed the boot hook. The hook only covers the reboot case, the cron job is what keeps the tunnel up from then on, and it's the backstop if the hook gives up waiting for your WAN.
  1. Last thing we need to set up is maximum MSS for TCP packets, which is 40 bytes smaller than the MTU of WireGuard.  By default Wireguard uses 1420 bytes MTU. So we need to set an MSS maximum of 1380. (Without this you may have issues loading websites or slow speeds).
     1. Goto `Firewall: Settings: Normalization`
     1. Click `Add`
@@ -127,6 +132,8 @@ Update Steps:
 1. Populate the new `PIAWireguard.json` based on your old config file
 1. Upload new `PIAWireguard.py` and `PIAWireguard.json` file to `/conf/`
 1. Upload new `actions_piawireguard.conf` file to `/usr/local/opnsense/service/conf/actions.d/`
+1. Upload the `99-piawireguard` boot hook to `/usr/local/etc/rc.syshook.d/start/` and make it executable with `chmod +x /usr/local/etc/rc.syshook.d/start/99-piawireguard`, see [Run at boot](#run-at-boot)
+1. Re-run `chmod +x /conf/PIAWireguard.py`. Downloading the script leaves it non executable, and the `PIA WireGuard Change Tunnel's Server` action runs it directly, so it stops working until you do
 1. Run `service configd restart` to refresh new actions file via SSH
 1. There's a few bits in the WireGuard section in OPNsense you need to rename
     1. Rename current WG instance name to `pia-{instancename}` from `PIA`
@@ -169,24 +176,59 @@ Example config
 ===
 You may list the arguments you can pass in to the script by doing the following "/conf/PIAWireguard.py --help` an example output is below.
 ```
-usage: PIAWireguard.py [-h] [--debug] [--listregions] [--changeserver [instancename]]
+usage: PIAWireguard.py [-h] [--debug] [--listregions] [--changeserver [instancename]] [--wait [seconds]]
 
 Python script to automate connections to PIA's WireGuard Servers. Source:
 https://github.com/FingerlessGlov3s/OPNsensePIAWireguard
 
-optional arguments:
+options:
   -h, --help            show this help message and exit
   --debug               Enable debug logging
   --listregions         List available regions and their properties
   --changeserver [instancename]
                         Change server for instance name or "all" for all instances
+  --wait [seconds]      Wait for OPNsense's API and internet connectivity before doing
+                        anything, for use at boot. Waits 300 seconds if no value is
+                        given, maximum 900
 ```
 
 `--debug` shows debug logging, to see what the script is doing or maybe not doing \
 `--listregions` lists all of the available PIA regions \
 `--changeserver [instancename]` allows you to rotate/change the server your connected to for that instance. \
+`--wait [seconds]` waits for OPNsense's API and for internet connectivity before doing any work, for use at boot. See [Run at boot](#run-at-boot). The boot hook passes this for you, **don't add it to the cron job**.
 
 Example: `/conf/PIAWireguard.py --debug --changeserver instance2` will change the server that instance2 is connecting too and print all debug messages.
+
+***Run at boot***
+===
+When OPNsense reboots it clears `/tmp`, which is where the script keeps each tunnel's gateway file, so every tunnel has to be built again from scratch. Without a boot hook nothing does that until the next 5 minute cron job comes around, so you can be sat with no VPN for up to 5 minutes after every reboot.
+
+The `99-piawireguard` file you installed during setup fixes that. OPNsense runs everything in `/usr/local/etc/rc.syshook.d/start/` once the rest of the router is up, so by the time it runs your interfaces, routing, firewall and WireGuard are all configured.
+
+That still isn't quite enough on its own, because if your WAN uses DHCP or PPPoE it may not have an IP address yet, and the script needs the internet to talk to PIA. So the hook runs the script with `--wait 300`, which makes it sit there checking until both OPNsense's own API answers and PIA's server list can be downloaded, then it gets on with building the tunnels. Downloading the server list is a neat check for this because it only works if you have a route, working DNS and actual internet access. If 5 minutes go by and it still isn't ready, it gives up and lets the cron job take over.
+
+The hook puts the work in the background so it doesn't hold up the rest of your boot, and sends the output to the system log. You'll find it under `System: Log Files: General`, filtered on `PIAWireguard`.
+
+Things worth knowing:
+- **Don't add `--debug` to the hook.** Debug logging includes your PIA authentication token, and this output is written to a log file that gets kept.
+- To test it without rebooting, run `sh /usr/local/etc/rc.syshook.d/start/99-piawireguard` and then watch the General log. It'll return immediately, because the actual work is backgrounded. To watch it happen instead, run `/conf/PIAWireguard.py --debug --wait 30` directly.
+- If you want to change how long it waits, edit `PIAWG_WAIT` at the top of the hook file. The script caps it at 900 seconds.
+- To remove it, just `rm /usr/local/etc/rc.syshook.d/start/99-piawireguard`. The cron job carries on as before.
+- The hook survives firmware updates, but it is **not** included in your OPNsense config backup, the same as `/conf/PIAWireguard.py` itself. If you rebuild your router from a config backup you'll need to put these files back by hand.
+- When the script changes server it reconfigures WireGuard, which briefly restarts all of your WireGuard tunnels, not only the PIA ones. This has always been the case, it's just more noticeable at boot when every tunnel gets rebuilt at once.
+- If you use multiple WANs with `tunnelGateway`, be aware the connectivity check goes out of your **default** WAN, so it can't tell you whether the WAN you've pinned the tunnel to is up yet. The cron job is your backstop there.
+
+***Only one run at a time***
+===
+The boot hook and the cron job can overlap, for example if the hook is still waiting for a slow WAN when the 5 minute cron job fires. Two runs configuring the same tunnel at once would fight each other, so the script takes a lock (`/tmp/PIAWireguard.lock`) before it does any work.
+
+If a run starts while another is still going, it logs the below and exits without doing anything. This is normal and not an error, the run that already had the lock is doing the work.
+
+```
+WARNING:Skipping this run, another run is already in progress (pid 1234)
+```
+
+The lock is held by the process itself, so it's released automatically however the script ends, even if it's killed. There's no stale lock file to clear up. `--listregions` doesn't take the lock, as it only reads from PIA and doesn't change anything.
 
 ***Port Forwarding***
 ===

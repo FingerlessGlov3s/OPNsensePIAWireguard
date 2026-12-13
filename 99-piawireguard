@@ -1,0 +1,31 @@
+#!/bin/sh
+
+# PIA WireGuard boot hook
+# https://github.com/FingerlessGlov3s/OPNsensePIAWireguard
+#
+# Install to /usr/local/etc/rc.syshook.d/start/99-piawireguard and make it executable:
+#   chmod +x /usr/local/etc/rc.syshook.d/start/99-piawireguard
+#
+# A reboot clears /tmp, which takes each tunnel's gateway file with it, so every tunnel has to be built
+# again. OPNsense runs this once the rest of the router is up, so interfaces, routing, the firewall and
+# WireGuard are all configured by now, but the WAN may still be waiting on DHCP or PPPoE. So we ask the
+# script to wait for the API and for internet connectivity before it configures anything, and leave the
+# 5 minute cron job as the backstop if it gives up. The work is put in the background so the rest of the
+# boot isn't held up by the wait, and its output goes to the system log under the tag PIAWireguard
+# (System: Log Files: General).
+#
+# Don't add --debug here, debug logging includes your PIA auth token and this output is kept in the log.
+
+PIAWG_SCRIPT="/conf/PIAWireguard.py"
+PIAWG_WAIT="300"
+
+[ -f "${PIAWG_SCRIPT}" ] || exit 0
+
+/usr/bin/logger -t PIAWireguard "boot hook starting, waiting up to ${PIAWG_WAIT} seconds for the router to be ready"
+
+{
+    /usr/local/bin/python3 "${PIAWG_SCRIPT}" --wait "${PIAWG_WAIT}" 2>&1
+    echo "boot run finished with exit code $?"
+} < /dev/null 2>&1 | /usr/bin/logger -t PIAWireguard &
+
+exit 0

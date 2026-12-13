@@ -21,6 +21,7 @@ FingerlessGlov3s on Github
 import argparse
 import base64
 import datetime
+import fcntl
 import ipaddress
 import json
 import logging
@@ -350,6 +351,62 @@ def GenerateFakeWGKey():
     public_key = base64.b64encode(key).decode('utf-8')
     return public_key
 
+def WaitUntilReady(waitSeconds):
+    """
+    When we're run at boot the WebUI may not be listening yet, and the WAN may still be waiting on DHCP or
+    PPPoE, so before we touch anything we wait for OPNsense's API to answer and for PIA's server list to be
+    fetchable. Fetching the server list proves we have a route, working DNS and internet, and it's the first
+    thing a tunnel change needs anyway, so we keep hold of it. Returns False if we ran out of time, leaving
+    the cron job to pick the work up later.
+    """
+    started = time.monotonic() # monotonic, as ntpd is likely to step the clock while we're sat here
+    deadline = started + waitSeconds
+    logger.info(f"Waiting up to {waitSeconds} seconds for OPNsense's API and internet connectivity")
+    opnsenseReady = False
+    while True:
+        if opnsenseReady is False:
+            try:
+                # Any answer at all means the WebUI is listening. A bad one is the main script's job to report,
+                # otherwise a wrong API key would just sit here looping until the deadline.
+                opnsenseRequestsSession.get(f"{config['opnsenseURL']}/api/wireguard/server/searchServer/", timeout=10)
+                opnsenseReady = True
+                logger.debug("OPNsense's API is answering")
+            except requests.RequestException as e:
+                logger.debug(f"OPNsense's API isn't answering yet: {str(e)}")
+        if opnsenseReady:
+            try:
+                GetServerList()
+                logger.info(f"OPNsense's API and internet connectivity confirmed after {int(time.monotonic() - started)} seconds, "
+                    f"giving OPNsense {waitSettle} seconds to settle before making any changes")
+                time.sleep(waitSettle) # the WAN coming up sets OPNsense off reconfiguring itself, don't start on top of that
+                return True
+            except (ValueError, requests.RequestException) as e:
+                logger.debug(f"PIA's server list isn't reachable yet: {str(e)}")
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(waitInterval)
+
+def AcquireLock():
+    """
+    Only one run may configure tunnels at a time, otherwise the boot run and the cron job could both be asking
+    PIA for a new connection and end up fighting over the same tunnel. The lock belongs to the process, so the
+    kernel releases it however the script ends, there's no stale lock to clear up.
+    """
+    try:
+        lockHandle = open(state.lockFile, 'a+')
+    except OSError as e:
+        raise ValueError(f"unable to open lock file {state.lockFile}: {str(e)}")
+    try:
+        fcntl.flock(lockHandle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lockHandle.seek(0)
+        raise ValueError(f"another run is already in progress (pid {lockHandle.read().strip()})")
+    lockHandle.seek(0)
+    lockHandle.truncate()
+    lockHandle.write(str(os.getpid()))
+    lockHandle.flush()
+    return lockHandle
+
 
 # Function for DNS override taken from https://stackoverflow.com/a/60751327/3927406
 dns_cache = {}
@@ -419,6 +476,7 @@ class State:
     dedicatedIpApi = 'https://www.privateinternetaccess.com/api/client/v2/dedicated_ip'
     token = ''
     ca = os.path.join(sys.path[0], "ca.rsa.4096.crt")
+    lockFile = '/tmp/PIAWireguard.lock'
     port = ''
     portSignature = ''
     metaCn = ''
@@ -437,12 +495,27 @@ if 'REQUESTS_CA_BUNDLE' in os.environ:
 logging.basicConfig(format='%(asctime)s %(levelname)s:%(message)s', datefmt='%Y-%m-%d %H:%M:%S', level=logging.INFO, stream=sys.stdout)
 logger = logging.getLogger("PIAWireGuard")
 
+# Pacing for --wait, see WaitUntilReady
+waitDefault = 300
+waitInterval = 10
+waitSettle = 5
+waitMaximum = 900
+
 # Create an argument parser
 parser = argparse.ArgumentParser(description="Python script to automate connections to PIA's WireGuard Servers. Source: https://github.com/FingerlessGlov3s/OPNsensePIAWireguard")
 parser.add_argument('--debug', action='store_true', help='Enable debug logging')
 parser.add_argument('--listregions', action='store_true', help='List available regions and their properties')
 parser.add_argument('--changeserver', metavar='instancename', nargs='?', help='Change server for instance name or "all" for all instances')
+parser.add_argument('--wait', metavar='seconds', nargs='?', type=int, const=waitDefault, help=f"Wait for OPNsense's API and internet connectivity before doing anything, for use at boot. Waits {waitDefault} seconds if no value is given, maximum {waitMaximum}")
 args = parser.parse_args()
+
+# --wait is capped, so a typo can't leave a python process sat there for the rest of the day
+if args.wait is not None:
+    if args.wait < 0:
+        parser.error("--wait can't be a negative number of seconds")
+    if args.wait > waitMaximum:
+        logger.warning(f"--wait {args.wait} is longer than the {waitMaximum} second maximum, waiting {waitMaximum} seconds instead")
+        args.wait = waitMaximum
 
 # Update the logging level based on the debug argument
 if args.debug:
@@ -469,6 +542,7 @@ except ValueError as e:
     sys.exit(1)
 
 state = State
+serverList = None # PIA's server list, fetched on demand by GetServerList()
 
 # Check if user wanted to list regions, and if so display them
 if args.listregions:
@@ -490,6 +564,22 @@ if args.listregions:
     sys.exit(0)
 
 opnsenseRequestsSession = CreateRequestsSession((config['opnsenseKey'], config['opnsenseSecret']), None, False)
+
+# When we're run at boot the router may still be coming up, so wait for it before we do anything
+if args.wait is not None:
+    if WaitUntilReady(args.wait) is False:
+        logger.error(f"Gave up after waiting {args.wait} seconds for OPNsense's API and internet connectivity, "
+            "the cron job will pick the tunnels up once the router is ready")
+        sys.exit(1)
+
+# Only one run may configure tunnels at a time, see AcquireLock. lockHandle must stay in scope for the whole
+# run, closing it would drop the lock.
+try:
+    lockHandle = AcquireLock()
+except ValueError as e:
+    logger.warning(f"Skipping this run, {str(e)}")
+    sys.exit(0)
+
 try:
     logger.debug("Getting OPNsense WireGuard Instances")
     request = GetRequest(opnsenseRequestsSession, f"{config['opnsenseURL']}/api/wireguard/server/searchServer/")
@@ -523,7 +613,7 @@ for instance_name in config.get('instances', {}):
         if keyPair['status'] != "ok":
             logger.error("keyPair response non ok status - trying to generate wireGuard key pair")
             sys.exit(2)
-        
+
         logger.debug("Adding new WireGuard instance (server)")
         instance_obj.WGPubkey = keyPair['pubkey']
         createObject = {
@@ -634,7 +724,6 @@ for instance_obj in instances_array:
 assignedVips = set()
 
 # Populate PIA server list
-serverList = None
 if any(instance_obj.ServerChange for instance_obj in instances_array):
     try:
         GetServerList()
@@ -1189,12 +1278,12 @@ for instance_obj in instances_array:
         if instance_obj.ServerChange or instance_obj.Port != 0:
             logger.debug(f"Running post configuration script for {instance_obj.Name}")
 
-            args = [instance_obj.Name]
+            scriptArgs = [instance_obj.Name]
             if instance_obj.Port != 0:
                 logger.debug(f"Adding forwarded port {instance_obj.Port} to second argument for {instance_obj.PostConfigScript}")
-                args.append(str(instance_obj.Port))  # Ensure it's a string for subprocess
+                scriptArgs.append(str(instance_obj.Port))  # Ensure it's a string for subprocess
 
-            result = subprocess.run([instance_obj.PostConfigScript] + args, capture_output=True, text=True)
+            result = subprocess.run([instance_obj.PostConfigScript] + scriptArgs, capture_output=True, text=True)
 
             log_level = logging.WARNING if result.returncode != 0 else logging.DEBUG
             logger.log(log_level, "Return code: %d", result.returncode)

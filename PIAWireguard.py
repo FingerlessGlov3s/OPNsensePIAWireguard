@@ -154,16 +154,21 @@ def CreateRequestsSession(auth, headers, verify = True):
         urllib3.disable_warnings() # stop the warnings
     return session
 
+class PIAUnauthorized(ValueError):
+    """The server answered 401, so the credentials or token we sent were refused."""
+
 def GetRequest(session, url, params = None):
     if not isinstance(session, requests.Session):
         raise ValueError("GET Request: Session variable not set.")
     try:
         r = session.get(url, params=params, timeout=10)
         if r.status_code == 401:
-            raise ValueError("unauthorized")
+            raise PIAUnauthorized("unauthorized")
         if r.status_code != 200:
             raise ValueError(f"returned non 200 status code - {r.text}")
         return r
+    except PIAUnauthorized as e:
+        raise PIAUnauthorized(f"GET Request: Failed {str(e)}")
     except ValueError as e:
         raise ValueError(f"GET Request: Failed {str(e)}")
     
@@ -210,17 +215,83 @@ def RegionPortForward(regionId):
             return region.get('port_forward')
     return None
 
+class PIARateLimited(ValueError):
+    """PIA answered 429, we're asking for tokens too often."""
+
 def PIAToken(data):
     try:
         url = state.tokenApi
         r = requests.post(url, headers={'User-Agent': 'Github: FingerlessGlov3s/OPNsensePIAWireguard', 'Content-Type': 'application/json'}, data=json.dumps(data), timeout=10)
         if r.status_code == 401:
             raise ValueError("unauthorized")
+        if r.status_code == 429:
+            raise PIARateLimited(f"GET Request: Failed returned non 200 status code - {r.text}")
         if r.status_code != 200:
             raise ValueError(f"returned non 200 status code - {r.text}")
         return json.loads(r.text)['token']
+    except PIARateLimited:
+        raise
     except ValueError as e:
         raise ValueError(f"GET Request: Failed {str(e)}")
+
+def ReadTokenCache():
+    try:
+        with open(state.tokenFile, 'r') as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(cache, dict) or cache.get('username') != config['piaUsername']:
+        return {} # missing, damaged, or the PIA login in the config has changed
+    return cache
+
+def WriteTokenCache(cache):
+    # The token is a login credential, so only root may read it, and it's swapped in whole so a crash can't leave half a file
+    tmpFile = state.tokenFile + '.tmp'
+    fd = os.open(tmpFile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600) # the mode above only applies when the file is created
+    with os.fdopen(fd, 'w') as f:
+        json.dump(cache, f)
+    os.replace(tmpFile, state.tokenFile)
+
+def SaveTokenCache(cache):
+    # A failed save must not stop a run that already has a working token, it just means we'll ask PIA again next time
+    try:
+        WriteTokenCache(cache)
+    except OSError as e:
+        logger.warning(f"Could not save PIA token cache to {state.tokenFile}: {str(e)}")
+
+def GetPIAToken():
+    """
+    Returns a PIA auth token, only asking PIA for one when we have to. PIA's tokens last 24 hours and the token API
+    is rate limited, so the token is kept in a file and reused by every tunnel and every run. If PIA does rate limit
+    us we leave it alone for a while, as retrying every cron run only keeps us locked out.
+    """
+    now = int(time.time())
+    cache = ReadTokenCache()
+    fetched = cache.get('fetched', 0)
+    if cache.get('token') and 0 <= now - fetched < tokenMaxAge:
+        logger.debug(f"Using saved PIA token, fetched {now - fetched} seconds ago")
+        return cache['token']
+
+    retryAfter = cache.get('retry_after', 0)
+    if now < retryAfter <= now + tokenBackoff: # an end time further out than the back-off means the clock has been stepped
+        raise PIARateLimited(f"PIA rate limited our last token request, not asking again until {time.strftime('%H:%M:%S', time.localtime(retryAfter))}")
+
+    logger.debug("Getting PIA Auth Token from global API")
+    try:
+        token = PIAToken({"username": config['piaUsername'], "password": config['piaPassword']})
+    except PIARateLimited:
+        SaveTokenCache({'username': config['piaUsername'], 'retry_after': now + tokenBackoff})
+        raise
+    SaveTokenCache({'username': config['piaUsername'], 'token': token, 'fetched': now})
+    return token
+
+def InvalidateToken():
+    """Forget the saved token, for when PIA's servers refuse it, so the next use asks for a new one."""
+    cache = ReadTokenCache()
+    cache.pop('token', None)
+    cache.pop('fetched', None)
+    SaveTokenCache(cache)
 
 def CheckIpInRoutes(ip, exemptNetif):
     try:
@@ -335,6 +406,8 @@ def PIAAddKey(instance_obj, wgCn, wgIp):
         }
         try:
             request = GetRequest(piaMetaSession, f"https://{wgCn}:1337/addKey", createObject)
+        except PIAUnauthorized as e:
+            raise PIAUnauthorized(f"addKey non-DIP - Error message: {str(e)}")
         except ValueError as e:
             raise ValueError(f"addKey non-DIP - Error message: {str(e)}")
     return json.loads(request.text)
@@ -490,6 +563,7 @@ class State:
     token = ''
     ca = os.path.join(sys.path[0], "ca.rsa.4096.crt")
     lockFile = '/tmp/PIAWireguard.lock'
+    tokenFile = os.path.join(sys.path[0], "PIAWireguard.token")
     port = ''
     portSignature = ''
     metaCn = ''
@@ -513,6 +587,11 @@ waitDefault = 300
 waitInterval = 10
 waitSettle = 5
 waitMaximum = 900
+
+# PIA's tokens last 24 hours, we stop using ours an hour early. If PIA rate limits the token API we leave it alone
+# for tokenBackoff seconds before asking again
+tokenMaxAge = 23 * 3600
+tokenBackoff = 30 * 60
 
 # Create an argument parser
 parser = argparse.ArgumentParser(description="Python script to automate connections to PIA's WireGuard Servers. Source: https://github.com/FingerlessGlov3s/OPNsensePIAWireguard")
@@ -744,15 +823,11 @@ for instance_obj in instances_array:
     if instance_obj.ServerChange == False:
         continue
     if instance_obj.Dip:
-        createObject = {
-            "username": config['piaUsername'],
-            "password": config['piaPassword']
-        }
         logger.debug("Getting PIA Auth Token as required for DIP")
         try:
-            piaToken = PIAToken(createObject)
+            piaToken = GetPIAToken()
         except ValueError as e:
-            logger.debug(f"Failed to get PIA Token: {str(e)}")
+            logger.error(f"PIAToken - Error message: {str(e)}")
             sys.exit(1)
         piaAuthHeaders = {
             "Authorization": f"Token {piaToken}",
@@ -853,14 +928,9 @@ for instance_obj in instances_array:
 
     # If non DIP get auth token from global API
     if instance_obj.Dip == False:
-        # Get PIA token from global API - Tokens last 24 hours, so we can make our requests for WG connection information and port if required
-        createObject = {
-            "username": config['piaUsername'],
-            "password": config['piaPassword']
-        }
-        logger.debug("Getting PIA Auth Token from global API")
+        # Get PIA token - Tokens last 24 hours, so we can make our requests for WG connection information and port if required
         try:
-            state.token = PIAToken(createObject)
+            state.token = GetPIAToken()
         except ValueError as e:
             logger.error(f"PIAToken - Error message: {str(e)}")
             sys.exit(1)
@@ -902,6 +972,8 @@ for instance_obj in instances_array:
         try:
             candidateServerInfo = PIAAddKey(instance_obj, state.wgCn, state.wgIp)
         except ValueError as e:
+            if isinstance(e, PIAUnauthorized) and instance_obj.Dip is False:
+                InvalidateToken() # PIA refused our saved token, the next run will ask for a new one
             logger.error(str(e))
             sys.exit(1)
 
@@ -1137,14 +1209,9 @@ for instance_obj in instances_array:
     if newPortRequired:
         # Port refresh required to scheduled the Wireguard server adding the port.
         portRefresh = True
-        # get a new piatoken if we are renewing the port
-        createObject = {
-            "username": config['piaUsername'],
-            "password": config['piaPassword']
-        }
-        logger.debug("Getting PIA Auth Token from global API for port forwarding")
+        # we need a piatoken if we are renewing the port
         try:
-            state.token = PIAToken(createObject)
+            state.token = GetPIAToken()
         except ValueError as e:
             logger.error(f"PIAToken - Error message: {str(e)}")
             sys.exit(1)
@@ -1158,6 +1225,8 @@ for instance_obj in instances_array:
         try:
             request = GetRequest(getSignatureRequestsSession, f"https://{wireguardServerInfo['server_name']}:19999/getSignature", createObject)
         except ValueError as e:
+            if isinstance(e, PIAUnauthorized):
+                InvalidateToken() # PIA refused our saved token, the next run will ask for a new one
             logger.error(f"getSignature - Error message: {str(e)}")
             sys.exit(1)
         wireguardSignature = json.loads(request.text)
